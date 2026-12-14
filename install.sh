@@ -3,14 +3,20 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 if [[ ${1-} == -h || ${1-} == --help ]]; then
-    echo 'sudo bash install.sh [--server-ip 公网IPv4] [--port 443] [--handshake-host www.apple.com]'
-    echo '首次默认自动查询出口 IPv4。原参数重跑可恢复 clash.yaml，不更换凭据。'
+    cat <<'HELP'
+sudo bash install.sh [--server-ip IPv4] [--port 端口] [--handshake-host 域名]
+首次不指定地址会查询公网 IPv4，默认 TCP 443，默认握手主机 www.apple.com。
+指定公网 IPv4 时监听 0.0.0.0，支持云平台 NAT。
+指定本机 RFC 1918 私有地址时只监听该地址，例如
+  sudo bash install.sh --server-ip 192.168.1.100 --port 4000
+重跑时保留未指定的参数和已有凭据。无参数重跑可重新导出 clash.yaml。
+HELP
     exit 0
 fi
 [[ $EUID == 0 ]] || { echo '请使用 sudo bash install.sh' >&2; exit 1; }
 [[ -f /etc/debian_version && -d /run/systemd/system ]] ||
     { echo '需要使用 systemd 的 Debian 或 Ubuntu。' >&2; exit 1; }
-if [[ ! -x /usr/bin/python3 || ! -x /usr/bin/curl || ! -x /usr/bin/ss || ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+if [[ ! -x /usr/bin/python3 || ! -x /usr/bin/curl || ! -x /usr/bin/ss || ! -s /etc/ssl/certs/ca-certificates.crt ]] || ! command -v ip >/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get -qq update
     apt-get -y -qq install --no-install-recommends python3 curl ca-certificates iproute2
@@ -20,6 +26,9 @@ exec /usr/bin/python3 -I - "$@" <<'PYTHON'
 import argparse, fcntl, grp, hashlib, ipaddress, json, os, pwd, re, secrets
 import shutil, socket, ssl, subprocess as sp, sys, tempfile, time, uuid
 from pathlib import Path
+
+if sys.version_info < (3, 8):
+    sys.exit("需要 Python 3.8 或更高版本。")
 
 # 官方稳定版。摘要取自 SagerNet 签名的 APT 索引，安装时不改系统软件源。
 VERSION = "1.14.9"
@@ -33,6 +42,9 @@ DIR = Path("/var/lib/sb-personal")
 STATE, CLIENT = DIR / "state.json", DIR / "clash.yaml"
 FLOW = "xtls-rprx-vision"
 CURL = ["curl", "-qfsSL", "--proto", "=https", "--connect-timeout", "12"]
+ANY = "0.0.0.0"
+LAN_NETS = tuple(ipaddress.IPv4Network(cidr) for cidr in
+                 ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 def require(ok, reason):
     if not ok:
@@ -62,6 +74,32 @@ def digest(data):
 def state_hash(config, ip, public):
     return digest(config + b"\0" + ip.encode() + b"\0" + public.encode())
 
+def endpoint(requested, saved):
+    # 只在首次且没有显式参数时查询。内网地址丢失时不回退到公网。
+    ip = requested if requested is not None else saved
+    automatic = ip is None
+    if automatic:
+        try:
+            ip = read(*CURL, "-4", "--noproxy", "*", "--max-time", "15", "https://api.ipify.org")
+        except sp.CalledProcessError:
+            raise RuntimeError("查询公网 IPv4 失败，请用 --server-ip 指定地址。") from None
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ipaddress.AddressValueError:
+        raise RuntimeError("地址无效，请用 --server-ip 指定单个 IPv4，不带端口或掩码。") from None
+    require(str(addr) == ip, "请使用标准点分十进制 IPv4 地址。")
+    if any(addr in network for network in LAN_NETS):
+        require(not automatic, "公网查询返回了私有地址，请用 --server-ip 显式指定。")
+        interfaces = json.loads(read("ip", "-j", "-4", "address", "show", "up"))
+        found = any(info.get("local") == ip for nic in interfaces
+                    if "LOOPBACK" not in nic.get("flags", [])
+                    for info in nic.get("addr_info", []))
+        require(found, f"{ip} 未配置在本机已启用的非回环网卡上。请用 ip -br -4 addr 查看。")
+        return ip, ip
+    require(addr.is_global and not addr.is_multicast and not addr.is_reserved,
+            "仅接受公网 IPv4 或本机的 10/8、172.16/12、192.168/16 私有地址。")
+    return ip, ANY
+
 def validate_host(host):
     require(len(host) <= 253 and "." in host and all(
         re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", s)
@@ -73,13 +111,13 @@ def validate_host(host):
         with ctx.wrap_socket(raw, server_hostname=host):
             pass
 
-def server_config(ip, port, host, user_id, private, short):
-    inbound = {"type": "vless", "listen": "0.0.0.0", "listen_port": port,
+def server_config(ip, listen, port, host, user_id, private, short):
+    inbound = {"type": "vless", "listen": listen, "listen_port": port,
         "users": [{"uuid": user_id, "flow": FLOW}],
         "tls": {"enabled": True, "server_name": host, "reality": {
             "enabled": True, "private_key": private, "short_id": [short],
             "handshake": {"server": host, "server_port": 443}}}}
-    # 先解析再过滤，禁止访问内网、云元数据、回环或服务器自身。
+    # 这里限制的是代理请求的目的地址，不限制客户端来自哪个网段。
     rules = [
         {"action": "resolve", "strategy": "ipv4_only", "server": "local"},
         {"ip_version": 6, "action": "reject"},
@@ -129,17 +167,33 @@ rules:
   - MATCH,出口
 """.encode()
 
-def listening(port):
-    return read("ss", "-H", "-lntp", "sport", "=", f":{port}")
+def main_pid():
+    return read("systemctl", "show", "sing-box", "-p", "MainPID", "--value")
 
-def check_service(port):
-    for _ in range(25):
-        pid = read("systemctl", "show", "sing-box", "-p", "MainPID", "--value")
-        if pid not in ("", "0") and f"pid={pid}," in listening(port):
+def listeners(port):
+    rows = read("ss", "-H", "-lntp", "sport", "=", f":{port}")
+    for row in rows.splitlines():
+        fields = row.split()
+        require(len(fields) >= 5 and fields[3].endswith(f":{port}"), "无法识别 ss 返回的监听地址。")
+        local = fields[3].rsplit(":", 1)[0].split("%", 1)[0]
+        yield local, re.findall(r"\bpid=(\d+),", row)
+
+def check_available(listen, port, previous_pid):
+    for local, pids in listeners(port):
+        if previous_pid in pids:
+            continue
+        wildcard = local in (ANY, "*", "[::]")
+        conflict = wildcard or local == listen or (listen == ANY and not local.startswith("["))
+        require(not conflict, f"{local}:{port} 已被其他服务占用，请用 --port 指定空闲端口。")
+
+def check_service(listen, port):
+    for _ in range(50):
+        pid = main_pid()
+        if pid not in ("", "0") and {addr for addr, pids in listeners(port) if pid in pids} == {listen}:
             if success("systemctl", "is-active", "sing-box") and success("systemctl", "is-enabled", "sing-box"):
                 return
         time.sleep(0.4)
-    raise RuntimeError("服务未正常监听。请查看 journalctl -u sing-box -n 30。")
+    raise RuntimeError(f"未确认 sing-box 正在监听 {listen}:{port}。请查看 journalctl -u sing-box -n 30。")
 
 def install(args):
     arch = read("dpkg", "--print-architecture")
@@ -166,19 +220,11 @@ def install(args):
         oldhost = item["tls"]["server_name"]
         require(Path(SB).is_file(), "已有配置，但缺少 sing-box 可执行文件。")
 
-    ip = args.server_ip or old.get("ip")
-    if not ip:
-        try:
-            ip = read(*CURL, "-4", "--noproxy", "*", "--max-time", "15", "https://api.ipify.org")
-        except sp.CalledProcessError:
-            raise RuntimeError("自动查询失败，请添加 --server-ip 你的公网IPv4。") from None
-    addr = ipaddress.IPv4Address(ip)
-    require(addr.is_global and not addr.is_multicast, "请提供服务器的公网 IPv4。")
+    ip, listen = endpoint(args.server_ip, None if fresh else old["ip"])
     port = args.port if args.port is not None else (oldport or 443)
     host = args.handshake_host or ("www.apple.com" if fresh else oldhost)
     require(0 < port < 65536, "端口应在 1 到 65535 之间。")
-    if port != oldport or not active:
-        require(not listening(port), f"TCP {port} 已占用，请用 --port 指定空闲端口。")
+    check_available(listen, port, main_pid() if active and oldport == port else None)
     if fresh or host != oldhost:
         validate_host(host)
     owner = pwd.getpwuid(int(os.environ.get("SUDO_UID", "0")))
@@ -220,7 +266,7 @@ def install(args):
                 and re.fullmatch(r"[0-9a-f]{8}", short), "凭据格式错误，已停止。")
 
         print("[4/6] 生成并校验服务端配置")
-        data = server_config(ip, port, host, user_id, private, short)
+        data = server_config(ip, listen, port, host, user_id, private, short)
         with tempfile.TemporaryDirectory() as tmp:
             test = Path(tmp) / "candidate.json"
             test.write_bytes(data)
@@ -235,7 +281,7 @@ def install(args):
             sp.run(["systemctl", "enable", "sing-box"], check=True)
         if not active or changed:
             sp.run(["systemctl", "restart" if active else "start", "sing-box"], check=True)
-        check_service(port)
+        check_service(listen, port)
 
         print("[6/6] 导出 clash.yaml")
         if fresh:
@@ -264,19 +310,25 @@ def install(args):
                 sp.run(["systemctl", "restart", "sing-box"], check=True)
         raise
 
-    print(f"服务已运行并启用自启，监听 TCP {port}。服务端配置 {CONF}")
+    mode = "公网" if listen == ANY else "局域网"
+    print(f"{mode}模式，服务已运行并启用自启。监听 TCP {listen}:{port}，客户端连接 {ip}:{port}。")
+    print(f"服务端配置 {CONF}，客户端配置 {CLIENT}")
     if shutil.which("ufw"):
         sp.run(["ufw", "status"], check=False)
     elif shutil.which("firewall-cmd"):
         sp.run(["firewall-cmd", "--query-port", f"{port}/tcp"], check=False)
     else:
         print("主机防火墙规则待核对。")
-    print(f"云安全组需放行 TCP {port}。脚本不会修改防火墙或 SSH。")
+    if listen == ANY:
+        print(f"请确认云安全组允许客户端访问 TCP {port}。")
+    else:
+        print(f"请确认局域网客户端能访问 {ip} 的 TCP {port}。局域网内使用无需公网端口映射。")
+    print("脚本不会修改防火墙、路由或 SSH。")
     print("在自己电脑上执行以下命令取回配置，然后用 Mihomo 客户端导入。")
     print(f"scp -p {owner.pw_name}@{ip}:{CLIENT} ./clash.yaml")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--server-ip")
     parser.add_argument("--port", type=int)
     parser.add_argument("--handshake-host")
