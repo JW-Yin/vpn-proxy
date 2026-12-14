@@ -142,9 +142,9 @@ dns:
   enable: true
   ipv6: false
   nameserver:
-    - "https://1.1.1.1/dns-query#VPS"
+    - "https://1.1.1.1/dns-query#{ip}"
 proxies:
-  - name: VPS
+  - name: "{ip}"
     type: vless
     server: "{ip}"
     port: {port}
@@ -162,7 +162,7 @@ proxies:
 proxy-groups:
   - name: 出口
     type: select
-    proxies: [VPS]
+    proxies: ["{ip}"]
 rules:
   - MATCH,出口
 """.encode()
